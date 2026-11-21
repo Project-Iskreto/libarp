@@ -88,21 +88,45 @@ pub fn build(b: *std.Build) void {
     });
     setupImports(lib_mod, header, checksum, packer, unpacker, verifier, signature);
 
-    const static_lib = b.addLibrary(.{
-        .name = "arp",
-        .root_module = cabi_mod,
-    });
-    b.installArtifact(static_lib);
+    const version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
+    const want_static = b.option(bool, "static", "Build the static library (default: true)") orelse true;
+    const want_shared = b.option(bool, "shared", "Build the shared library (default: true)") orelse true;
 
-    const want_shared = b.option(bool, "shared", "Also build a shared library (.dll/.so/.dylib)") orelse false;
+    if (want_static) {
+        const static_lib = b.addLibrary(.{
+            .name = "arp",
+            .root_module = cabi_mod,
+        });
+        b.installArtifact(static_lib);
+    }
+
     if (want_shared) {
         const shared = b.addLibrary(.{
             .name = "arp",
             .linkage = .dynamic,
+            .version = version,
             .root_module = cabi_mod,
         });
         b.installArtifact(shared);
     }
+
+    b.installFile("include/libarp.h", "include/libarp.h");
+
+    const pc = b.addWriteFiles();
+    const pc_file = pc.add("libarp.pc",
+        \\prefix=${pcfiledir}/../..
+        \\exec_prefix=${prefix}
+        \\libdir=${prefix}/lib
+        \\includedir=${prefix}/include
+        \\
+        \\Name: libarp
+        \\Description: ARP (Advanced Release Package) read/write library
+        \\Version: 0.1.0
+        \\Libs: -L${libdir} -larp
+        \\Cflags: -I${includedir}
+        \\
+    );
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(pc_file, .lib, "pkgconfig/libarp.pc").step);
 
     const lib_tests = b.addTest(.{ .root_module = lib_mod });
     const run_lib_tests = b.addRunArtifact(lib_tests);
