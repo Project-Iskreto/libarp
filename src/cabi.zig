@@ -7,7 +7,50 @@ const signature = @import("signature");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-const c = @import("c");
+const allocator = std.heap.smp_allocator;
+
+var threaded: std.Io.Threaded = blk: {
+    var t = std.Io.Threaded.init_single_threaded;
+    t.allocator = std.heap.page_allocator;
+    break :blk t;
+};
+
+fn io() std.Io {
+    return threaded.io();
+}
+
+fn pathSlice(path: [*:0]const u8) []const u8 {
+    return std.mem.span(path);
+}
+
+fn openRead(path: [*:0]const u8) !std.Io.File {
+    return std.Io.Dir.cwd().openFile(io(), pathSlice(path), .{}) catch return error.OpenFailed;
+}
+
+fn createWrite(path: [*:0]const u8) !std.Io.File {
+    return std.Io.Dir.cwd().createFile(io(), pathSlice(path), .{}) catch return error.OpenFailed;
+}
+
+fn closeFile(f: std.Io.File) void {
+    f.close(io());
+}
+
+fn deletePath(path: [*:0]const u8) void {
+    std.Io.Dir.cwd().deleteFile(io(), pathSlice(path)) catch {};
+}
+
+fn fileLength(f: std.Io.File) !u64 {
+    return f.length(io()) catch return error.IOFailed;
+}
+
+fn readExactAt(f: std.Io.File, buf: []u8, offset: u64) !void {
+    const n = f.readPositionalAll(io(), buf, offset) catch return error.IOFailed;
+    if (n != buf.len) return error.Truncated;
+}
+
+fn writeAllAt(f: std.Io.File, bytes: []const u8, offset: u64) !void {
+    f.writePositionalAll(io(), bytes, offset) catch return error.IOFailed;
+}
 
 pub const Err = enum(c_int) {
     ok = 0,
@@ -46,9 +89,10 @@ pub const CHeader = extern struct {
 };
 
 pub const CPackage = struct {
+    mm: std.Io.File.MemoryMap,
+    file: std.Io.File,
     bytes: [*]u8,
     len: usize,
-    fd: c_int,
     header: CHeader,
     data_off: usize,
     data_len: usize,
@@ -86,6 +130,7 @@ fn codeOf(e: anyerror) Err {
         error.AlreadySigned => .already_signed,
         error.HooksOffsetBad => .hooks_offset_bad,
         error.HooksOutOfBounds => .hooks_out_of_bounds,
+        error.OutOfMemory => .overflow,
         else => .unknown,
     };
 }
@@ -187,15 +232,13 @@ export fn arp_pack_stream_ex(
 fn packStreamInternal(out_path: [*:0]const u8, info: []const u8, data_path: [*:0]const u8, hooks_path: ?[*:0]const u8, write_checksum: bool) !void {
     if (info.len > std.math.maxInt(u32)) return error.InfoTooLarge;
 
-    const fin = c.fopen(data_path, "rb") orelse return error.OpenFailed;
-    defer _ = c.fclose(fin);
-    const data_size = try fileSize(fin);
+    const fin = try openRead(data_path);
+    defer closeFile(fin);
+    const data_size = try fileLength(fin);
 
-    const hooks_file: ?*c.FILE = if (hooks_path) |hp| (c.fopen(hp, "rb") orelse return error.OpenFailed) else null;
-    defer if (hooks_file) |hf| {
-        _ = c.fclose(hf);
-    };
-    const hooks_size: usize = if (hooks_file) |hf| try fileSize(hf) else 0;
+    const hooks_file: ?std.Io.File = if (hooks_path) |hp| try openRead(hp) else null;
+    defer if (hooks_file) |hf| closeFile(hf);
+    const hooks_size: u64 = if (hooks_file) |hf| try fileLength(hf) else 0;
 
     const data_offset: u64 = header.HeaderSize + info.len;
     const h = header.Header{
@@ -209,45 +252,39 @@ fn packStreamInternal(out_path: [*:0]const u8, info: []const u8, data_path: [*:0
         .reserved = @splat(0),
     };
 
-    const fout = c.fopen(out_path, "wb") orelse return error.OpenFailed;
-    defer _ = c.fclose(fout);
+    const fout = try createWrite(out_path);
+    defer closeFile(fout);
 
+    var out_off: u64 = 0;
     const hdr_bytes = h.serialize();
-    if (@as(usize, @intCast(c.fwrite(&hdr_bytes, 1, hdr_bytes.len, fout))) != hdr_bytes.len)
-        return error.IOFailed;
-    if (info.len > 0 and @as(usize, @intCast(c.fwrite(info.ptr, 1, info.len, fout))) != info.len)
-        return error.IOFailed;
+    try writeAllAt(fout, &hdr_bytes, out_off);
+    out_off += hdr_bytes.len;
+    if (info.len > 0) {
+        try writeAllAt(fout, info, out_off);
+        out_off += @intCast(info.len);
+    }
 
     var sha = Sha256.init(.{});
     if (write_checksum) sha.update(info);
 
-    try streamFile(fin, fout, &sha, write_checksum);
-    if (hooks_file) |hf| try streamFile(hf, fout, &sha, write_checksum);
+    try streamFile(fin, fout, &out_off, &sha, write_checksum);
+    if (hooks_file) |hf| try streamFile(hf, fout, &out_off, &sha, write_checksum);
 
     if (!write_checksum) return;
     const got = sha.finalResult();
-    if (c.fseek(fout, 38, c.SEEK_SET) != 0) return error.IOFailed;
-    if (@as(usize, @intCast(c.fwrite(&got, 1, 8, fout))) != 8) return error.IOFailed;
+    try writeAllAt(fout, got[0..8], 38);
 }
 
-fn fileSize(f: *c.FILE) !usize {
-    if (c.fseek(f, 0, c.SEEK_END) != 0) return error.IOFailed;
-    const ft = c.ftell(f);
-    if (ft < 0) return error.IOFailed;
-    if (c.fseek(f, 0, c.SEEK_SET) != 0) return error.IOFailed;
-    return @intCast(ft);
-}
-
-fn streamFile(fin: *c.FILE, fout: *c.FILE, sha: *Sha256, hash: bool) !void {
+fn streamFile(fin: std.Io.File, fout: std.Io.File, out_off: *u64, sha: *Sha256, hash: bool) !void {
     var buf: [64 * 1024]u8 = undefined;
+    var in_off: u64 = 0;
     while (true) {
-        const n: usize = @intCast(c.fread(&buf, 1, buf.len, fin));
-        if (n == 0) {
-            if (c.ferror(fin) != 0) return error.IOFailed;
-            return;
-        }
-        if (@as(usize, @intCast(c.fwrite(&buf, 1, n, fout))) != n) return error.IOFailed;
+        const n = fin.readPositional(io(), &.{buf[0..]}, in_off) catch return error.IOFailed;
+        if (n == 0) return;
+        try writeAllAt(fout, buf[0..n], out_off.*);
+        out_off.* += @intCast(n);
         if (hash) sha.update(buf[0..n]);
+        in_off += @intCast(n);
     }
 }
 
@@ -287,32 +324,34 @@ export fn arp_open(path: [*:0]const u8, out: ?*?*CPackage) Err {
 }
 
 fn openInternal(path: [*:0]const u8) !*CPackage {
-    const fd = c.open(path, c.O_RDONLY);
-    if (fd < 0) return error.OpenFailed;
-    errdefer _ = c.close(fd);
+    const file = try openRead(path);
+    errdefer closeFile(file);
 
-    var st: c.struct_stat = undefined;
-    if (c.fstat(fd, &st) != 0) return error.IOFailed;
-    const len: usize = @intCast(st.st_size);
-    if (len < header.HeaderSize) return error.Truncated;
+    const len_u64 = try fileLength(file);
+    if (len_u64 < header.HeaderSize) return error.Truncated;
+    if (len_u64 > std.math.maxInt(usize)) return error.Overflow;
+    const len: usize = @intCast(len_u64);
 
-    const raw = c.mmap(null, len, c.PROT_READ, c.MAP_PRIVATE, fd, 0);
-    if (raw == c.MAP_FAILED) return error.IOFailed;
-    errdefer _ = c.munmap(raw, len);
-    const bytes: [*]u8 = @ptrCast(raw.?);
+    var mm = std.Io.File.MemoryMap.create(io(), file, .{
+        .len = len,
+        .protection = .{ .read = true },
+        .populate = false,
+    }) catch return error.IOFailed;
+    errdefer mm.destroy(io());
 
+    const bytes: [*]u8 = @ptrCast(mm.memory.ptr);
     const buf = bytes[0..len];
-    const h = try header.parseChecked(buf, len);
+    const h = try header.parseChecked(buf, len_u64);
     const data_off: usize = @intCast(h.data_offset);
-    const content_end: usize = @intCast(h.contentEnd(len));
+    const content_end: usize = @intCast(h.contentEnd(len_u64));
     const data_end: usize = if (h.hooks_offset != 0) @intCast(h.hooks_offset) else content_end;
 
-    const pkg_raw = c.malloc(@sizeOf(CPackage)) orelse return error.Overflow;
-    const pkg: *CPackage = @ptrCast(@alignCast(pkg_raw));
+    const pkg = allocator.create(CPackage) catch return error.Overflow;
     pkg.* = .{
+        .mm = mm,
+        .file = file,
         .bytes = bytes,
         .len = len,
-        .fd = fd,
         .header = .{
             .version = h.version,
             .info_size = h.info_size,
@@ -335,9 +374,9 @@ fn openInternal(path: [*:0]const u8) !*CPackage {
 
 export fn arp_free(pkg: ?*CPackage) void {
     const p = pkg orelse return;
-    _ = c.munmap(@ptrCast(p.bytes), p.len);
-    _ = c.close(p.fd);
-    c.free(p);
+    p.mm.destroy(io());
+    closeFile(p.file);
+    allocator.destroy(p);
 }
 
 export fn arp_package_header(pkg: ?*const CPackage) ?*const CHeader {
@@ -431,24 +470,20 @@ export fn arp_verify_file(path: [*:0]const u8, trusted_dir: ?[*:0]const u8) Err 
 }
 
 fn verifyFileStreaming(path: [*:0]const u8, trusted_dir: ?[*:0]const u8) !Err {
-    const f = c.fopen(path, "rb") orelse return error.OpenFailed;
-    defer _ = c.fclose(f);
+    const f = try openRead(path);
+    defer closeFile(f);
 
-    const file_size = try fileSize(f);
+    const file_size = try fileLength(f);
 
     var hdr_bytes: [header.HeaderSize]u8 = undefined;
-    if (@as(usize, @intCast(c.fread(&hdr_bytes, 1, hdr_bytes.len, f))) != hdr_bytes.len)
-        return error.Truncated;
-    const h = try header.parseChecked(&hdr_bytes, @intCast(file_size));
+    try readExactAt(f, &hdr_bytes, 0);
+    const h = try header.parseChecked(&hdr_bytes, file_size);
 
     if (h.sig_size == 0) return .unsigned;
 
-    if (c.fseek(f, @intCast(h.sig_offset), c.SEEK_SET) != 0) return error.IOFailed;
     var blob: [header.SignatureSize]u8 = undefined;
-    if (@as(usize, @intCast(c.fread(&blob, 1, blob.len, f))) != blob.len)
-        return error.Truncated;
+    try readExactAt(f, &blob, h.sig_offset);
 
-    if (c.fseek(f, 0, c.SEEK_SET) != 0) return error.IOFailed;
     var sv = switch (signature.beginStream(&blob)) {
         .status => |st| return policy(toStatus(st), @splat(0), trusted_dir),
         .ready => |v| v,
@@ -456,12 +491,14 @@ fn verifyFileStreaming(path: [*:0]const u8, trusted_dir: ?[*:0]const u8) !Err {
 
     var buf: [64 * 1024]u8 = undefined;
     var remaining: u64 = h.sig_offset;
+    var off: u64 = 0;
     while (remaining > 0) {
         const want: usize = @intCast(@min(remaining, buf.len));
-        const n: usize = @intCast(c.fread(&buf, 1, want, f));
+        const n = f.readPositional(io(), &.{buf[0..want]}, off) catch return error.IOFailed;
         if (n == 0) return error.Truncated;
         sv.update(buf[0..n]);
-        remaining -= n;
+        remaining -= @intCast(n);
+        off += @intCast(n);
     }
 
     const res = sv.finish();
@@ -483,20 +520,14 @@ fn policy(st: CVerifyStatus, kid: [8]u8, trusted_dir: ?[*:0]const u8) Err {
 
 fn keyInDir(dir: [*:0]const u8, key_id: [8]u8) bool {
     var buf: [4096]u8 = undefined;
-    var i: usize = 0;
-    while (dir[i] != 0) : (i += 1) {
-        if (i + 17 >= buf.len) return false;
-        buf[i] = dir[i];
-    }
-    buf[i] = '/';
-    i += 1;
+    const d = pathSlice(dir);
+    if (d.len + 17 > buf.len) return false;
+    @memcpy(buf[0..d.len], d);
+    buf[d.len] = '/';
     const hex = std.fmt.bytesToHex(key_id, .lower);
-    @memcpy(buf[i .. i + 16], &hex);
-    i += 16;
-    buf[i] = 0;
-    const p: [*:0]const u8 = @ptrCast(&buf);
-    const f = c.fopen(p, "rb") orelse return false;
-    _ = c.fclose(f);
+    @memcpy(buf[d.len + 1 ..][0..16], &hex);
+    const f = std.Io.Dir.cwd().openFile(io(), buf[0 .. d.len + 17], .{}) catch return false;
+    closeFile(f);
     return true;
 }
 
@@ -528,10 +559,10 @@ export fn arp_sign_file(path: [*:0]const u8, seed: ?[*]const u8) Err {
 }
 
 fn signFileInternal(path: [*:0]const u8, seed: [32]u8) !void {
-    const input = try readPathBytes(path, std.heap.c_allocator);
-    defer std.heap.c_allocator.free(input);
-    const signed_bytes = try signature.sign(std.heap.c_allocator, input, seed);
-    defer std.heap.c_allocator.free(signed_bytes);
+    const input = try readPathBytes(path, allocator);
+    defer allocator.free(input);
+    const signed_bytes = try signature.sign(allocator, input, seed);
+    defer allocator.free(signed_bytes);
     try writePathBytes(path, signed_bytes);
 }
 
@@ -552,8 +583,8 @@ export fn arp_sign_mem(
 }
 
 fn signMemInternal(input: []const u8, out: []u8, seed: [32]u8, out_len: *usize) !void {
-    const signed_bytes = try signature.sign(std.heap.c_allocator, input, seed);
-    defer std.heap.c_allocator.free(signed_bytes);
+    const signed_bytes = try signature.sign(allocator, input, seed);
+    defer allocator.free(signed_bytes);
     if (out.len < signed_bytes.len) return error.BufferTooSmall;
     @memcpy(out[0..signed_bytes.len], signed_bytes);
     out_len.* = signed_bytes.len;
@@ -568,39 +599,32 @@ export fn arp_unpack_stream(
 }
 
 fn unpackStreamInternal(arp_path: [*:0]const u8, data_out_path: [*:0]const u8) !void {
-    const fin = c.fopen(arp_path, "rb") orelse return error.OpenFailed;
-    defer _ = c.fclose(fin);
+    const fin = try openRead(arp_path);
+    defer closeFile(fin);
 
-    if (c.fseek(fin, 0, c.SEEK_END) != 0) return error.IOFailed;
-    const ft = c.ftell(fin);
-    if (ft < 0) return error.IOFailed;
-    const file_size: u64 = @intCast(ft);
-    if (c.fseek(fin, 0, c.SEEK_SET) != 0) return error.IOFailed;
+    const file_size = try fileLength(fin);
 
     var hdr_bytes: [header.HeaderSize]u8 = undefined;
-    var off: usize = 0;
-    while (off < hdr_bytes.len) {
-        const n: usize = @intCast(c.fread(&hdr_bytes[off], 1, hdr_bytes.len - off, fin));
-        if (n == 0) return error.Truncated;
-        off += n;
-    }
+    try readExactAt(fin, &hdr_bytes, 0);
     const h = try header.Header.parse(hdr_bytes);
     try h.validateFormat();
     try h.validateBounds(file_size);
 
-    const fout = c.fopen(data_out_path, "wb") orelse return error.OpenFailed;
-    defer _ = c.fclose(fout);
+    const fout = try createWrite(data_out_path);
+    defer closeFile(fout);
 
     var sha = Sha256.init(.{});
     var buf: [64 * 1024]u8 = undefined;
 
+    var in_off: u64 = header.HeaderSize;
     var skip: u64 = h.data_offset - header.HeaderSize;
     while (skip > 0) {
         const want: usize = @intCast(@min(skip, buf.len));
-        const n: usize = @intCast(c.fread(&buf, 1, want, fin));
+        const n = fin.readPositional(io(), &.{buf[0..want]}, in_off) catch return error.IOFailed;
         if (n == 0) return error.Truncated;
         sha.update(buf[0..n]);
-        skip -= n;
+        skip -= @intCast(n);
+        in_off += @intCast(n);
     }
 
     const data_len: ?u64 = if (h.hooks_offset != 0)
@@ -609,11 +633,11 @@ fn unpackStreamInternal(arp_path: [*:0]const u8, data_out_path: [*:0]const u8) !
         h.sig_offset - h.data_offset
     else
         null;
-    try pipeExact(fin, fout, &sha, data_len);
+    try pipeExact(fin, fout, &in_off, &sha, data_len);
 
     if (h.hooks_offset != 0) {
         const hooks_len: ?u64 = if (h.sig_size != 0) h.sig_offset - h.hooks_offset else null;
-        try pipeExact(fin, null, &sha, hooks_len);
+        try pipeExact(fin, null, &in_off, &sha, hooks_len);
     }
 
     if (!checksum.isZero(h.checksum)) {
@@ -622,57 +646,45 @@ fn unpackStreamInternal(arp_path: [*:0]const u8, data_out_path: [*:0]const u8) !
     }
 }
 
-fn pipeExact(fin: *c.FILE, fout: ?*c.FILE, sha: *Sha256, len: ?u64) !void {
+fn pipeExact(fin: std.Io.File, fout: ?std.Io.File, in_off: *u64, sha: *Sha256, len: ?u64) !void {
     var buf: [64 * 1024]u8 = undefined;
     if (len) |n| {
         var remaining = n;
         while (remaining > 0) {
             const want: usize = @intCast(@min(remaining, buf.len));
-            const r: usize = @intCast(c.fread(&buf, 1, want, fin));
+            const r = fin.readPositional(io(), &.{buf[0..want]}, in_off.*) catch return error.IOFailed;
             if (r == 0) return error.Truncated;
-            if (fout) |fo| {
-                if (@as(usize, @intCast(c.fwrite(&buf, 1, r, fo))) != r) return error.IOFailed;
-            }
+            if (fout) |fo| fo.writeStreamingAll(io(), buf[0..r]) catch return error.IOFailed;
             sha.update(buf[0..r]);
-            remaining -= r;
+            in_off.* += @intCast(r);
+            remaining -= @intCast(r);
         }
     } else {
         while (true) {
-            const r: usize = @intCast(c.fread(&buf, 1, buf.len, fin));
-            if (r == 0) {
-                if (c.ferror(fin) != 0) return error.IOFailed;
-                return;
-            }
-            if (fout) |fo| {
-                if (@as(usize, @intCast(c.fwrite(&buf, 1, r, fo))) != r) return error.IOFailed;
-            }
+            const r = fin.readPositional(io(), &.{buf[0..]}, in_off.*) catch return error.IOFailed;
+            if (r == 0) return;
+            if (fout) |fo| fo.writeStreamingAll(io(), buf[0..r]) catch return error.IOFailed;
             sha.update(buf[0..r]);
+            in_off.* += @intCast(r);
         }
     }
 }
 
 fn writePathBytes(path: [*:0]const u8, bytes: []const u8) !void {
-    const f = c.fopen(path, "wb") orelse return error.OpenFailed;
-    defer _ = c.fclose(f);
+    const f = try createWrite(path);
+    defer closeFile(f);
     if (bytes.len == 0) return;
-    if (@as(usize, @intCast(c.fwrite(bytes.ptr, 1, bytes.len, f))) != bytes.len)
-        return error.IOFailed;
+    try writeAllAt(f, bytes, 0);
 }
 
-fn readPathBytes(path: [*:0]const u8, allocator: std.mem.Allocator) ![]u8 {
-    const f = c.fopen(path, "rb") orelse return error.OpenFailed;
-    defer _ = c.fclose(f);
-    if (c.fseek(f, 0, c.SEEK_END) != 0) return error.IOFailed;
-    const end: usize = @intCast(c.ftell(f));
-    if (c.fseek(f, 0, c.SEEK_SET) != 0) return error.IOFailed;
-    const buf = try allocator.alloc(u8, end);
-    if (buf.len == 0) return buf;
-    var off: usize = 0;
-    while (off < buf.len) {
-        const n: usize = @intCast(c.fread(@ptrCast(buf.ptr + off), 1, buf.len - off, f));
-        if (n == 0) return error.Truncated;
-        off += n;
-    }
+fn readPathBytes(path: [*:0]const u8, alloc: std.mem.Allocator) ![]u8 {
+    const f = try openRead(path);
+    defer closeFile(f);
+    const end = try fileLength(f);
+    if (end > std.math.maxInt(usize)) return error.Overflow;
+    const buf = try alloc.alloc(u8, @intCast(end));
+    errdefer alloc.free(buf);
+    try readExactAt(f, buf, 0);
     return buf;
 }
 
@@ -716,8 +728,8 @@ test "cabi arp_pack_mem roundtrip" {
 test "cabi arp_pack_stream writes valid arp" {
     const data_path = "zlibarp_cabi_data.bin";
     const out_path = "zlibarp_cabi_out.arp";
-    defer _ = c.remove(data_path);
-    defer _ = c.remove(out_path);
+    defer deletePath(data_path);
+    defer deletePath(out_path);
 
     const info = "name = \"demo\"\n";
     const data = "stream-payload-bytes";
@@ -770,9 +782,9 @@ test "cabi arp_unpack_stream extracts data" {
     const data_path = "zlibarp_cabi_in_data.bin";
     const arp_path = "zlibarp_cabi_src.arp";
     const out_path = "zlibarp_cabi_out_data.bin";
-    defer _ = c.remove(data_path);
-    defer _ = c.remove(arp_path);
-    defer _ = c.remove(out_path);
+    defer deletePath(data_path);
+    defer deletePath(arp_path);
+    defer deletePath(out_path);
 
     const info = "name = \"demo\"\n";
     const data = "stream-payload-bytes";
@@ -788,7 +800,7 @@ test "cabi arp_unpack_stream extracts data" {
 
 test "cabi read side errors" {
     const garbage_path = "zlibarp_cabi_bad.arp";
-    defer _ = c.remove(garbage_path);
+    defer deletePath(garbage_path);
     var garbage: [64]u8 = @splat('X');
     try writePathBytes(garbage_path, &garbage);
     try std.testing.expectEqual(Err.bad_magic, arp_unpack_stream(garbage_path, "zlibarp_cabi_never.bin"));
